@@ -1,6 +1,7 @@
 // End-to-end checks: the real module instance against a fake Syncthing, through Companion's
 // instance contract. This is the level at which "it connects" can actually be verified.
 import http from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 const D = '../dist'
 const ModuleInstance = (await import(`${D}/main.js`)).default
 
@@ -80,8 +81,18 @@ function makeContext() {
 }
 
 /** A fake Syncthing that answers everything the module asks for. */
-async function startSyncthing({ apiKey = 'the-real-key', requireKey = false, guiProtected = false } = {}) {
+async function startSyncthing({
+	apiKey = 'the-real-key',
+	requireKey = false,
+	guiProtected = false,
+	version = 'v1.29.2',
+	folders = [{ id: 'show', label: 'Show' }],
+	folderState = 'idle',
+	statusDelay = 0,
+} = {}) {
 	const seen = []
+	// How many folder status calls were open at the same time, at most.
+	const load = { open: 0, peak: 0, total: 0 }
 
 	const server = http.createServer((req, res) => {
 		const url = new URL(req.url, 'http://localhost')
@@ -125,7 +136,7 @@ async function startSyncthing({ apiKey = 'the-real-key', requireKey = false, gui
 
 		switch (url.pathname) {
 			case '/rest/system/version':
-				return send({ version: 'v1.29.2', longVersion: 'syncthing v1.29.2', os: 'windows', arch: 'amd64' })
+				return send({ version, longVersion: `syncthing ${version}`, os: 'windows', arch: 'amd64' })
 			case '/rest/system/status':
 				return send({ myID: 'LOCAL1-AAAAAAA', uptime: 3661 })
 			case '/rest/system/connections':
@@ -148,20 +159,27 @@ async function startSyncthing({ apiKey = 'the-real-key', requireKey = false, gui
 					{ deviceID: 'REMOTE1-BBBBBBB', name: 'Backup PC', paused: false },
 				])
 			case '/rest/config/folders':
-				return send([{ id: 'show', label: 'Show', type: 'sendreceive', paused: false, devices: [] }])
+				return send(folders.map((f) => ({ type: 'sendreceive', paused: false, devices: [], ...f })))
 			case '/rest/config/restart-required':
 				return send({ requiresRestart: false })
 			case '/rest/db/status':
-				return send({
-					state: 'idle',
-					globalBytes: 1000,
-					localBytes: 1000,
-					inSyncBytes: 1000,
-					needBytes: 0,
-					needTotalItems: 0,
-					pullErrors: 0,
-					receiveOnlyChangedFiles: 0,
-				})
+				load.open++
+				load.total++
+				load.peak = Math.max(load.peak, load.open)
+				setTimeout(() => {
+					load.open--
+					send({
+						state: folderState,
+						globalBytes: 1000,
+						localBytes: 1000,
+						inSyncBytes: 1000,
+						needBytes: 0,
+						needTotalItems: 0,
+						pullErrors: 0,
+						receiveOnlyChangedFiles: 0,
+					})
+				}, statusDelay)
+				return
 			case '/rest/db/completion':
 				return send({ completion: 100, globalBytes: 1000, needBytes: 0, needItems: 0, needDeletes: 0, sequence: 1 })
 			case '/rest/events':
@@ -176,7 +194,7 @@ async function startSyncthing({ apiKey = 'the-real-key', requireKey = false, gui
 	})
 
 	await new Promise((r) => server.listen(0, '127.0.0.1', r))
-	return { server, seen, port: server.address().port }
+	return { server, seen, load, port: server.address().port }
 }
 
 const baseConfig = (port) => ({
@@ -427,6 +445,170 @@ console.log('8. an unreachable instance reports a connection failure')
 	check('the connection variable is false', record.variables.connected === 'false')
 
 	await instance.destroy()
+}
+
+console.log('9. one failed action does not take the connection down')
+{
+	const syncthing = await startSyncthing({ requireKey: true })
+	const { context, record } = makeContext()
+	const instance = new ModuleInstance(context)
+	await instance.init(baseConfig(syncthing.port), true, { apiKey: 'the-real-key' })
+	await waitFor(() => record.statuses.at(-1)?.status === 'ok', 'the connection to come up')
+
+	// The fake answers 404 to anything it does not know, as Syncthing does for an unknown folder.
+	const before = record.statuses.length
+	const published = []
+	const publish = context.setVariableValues
+	context.setVariableValues = (values) => {
+		published.push(values.connected)
+		publish(values)
+	}
+	const options = { folder: 'music-old', mode: 'pause' }
+	await record.actions.folder_pause.callback({ options }, {})
+	check(
+		'the request reached Syncthing',
+		syncthing.seen.some((r) => r.path === '/rest/config/folders/music-old'),
+	)
+	check(
+		'the status stays ok throughout',
+		record.statuses.slice(before).every((s) => s.status === 'ok'),
+		JSON.stringify(record.statuses.slice(before)),
+	)
+	check('connected is never published as false', !published.includes('false'), JSON.stringify(published))
+
+	// Syncthing being gone is still a connection failure, whoever notices it first.
+	syncthing.server.closeAllConnections()
+	await new Promise((r) => syncthing.server.close(r))
+	await instance.runAction('Rescan', async (api) => void (await api.post('/rest/db/scan')))
+	check(
+		'an unreachable instance is still reported',
+		record.statuses.at(-1)?.status === 'connection_failure',
+		JSON.stringify(record.statuses.at(-1)),
+	)
+	await instance.destroy()
+}
+
+console.log('10. a rejected key during an action is still an authentication failure')
+{
+	const syncthing = await startSyncthing({ requireKey: true })
+	const { context, record } = makeContext()
+	const instance = new ModuleInstance(context)
+	await instance.init({ ...baseConfig(syncthing.port) }, true, { apiKey: 'wrong' })
+	await instance.runAction('Rescan', async (api) => void (await api.post('/rest/db/scan')))
+	check(
+		'it is reported as such',
+		record.statuses.at(-1)?.status === 'authentication_failure',
+		JSON.stringify(record.statuses.at(-1)),
+	)
+	await instance.destroy()
+	syncthing.server.close()
+}
+
+console.log('11. many folders are read a few at a time')
+{
+	const folders = Array.from({ length: 20 }, (_, i) => ({ id: `f${i}`, label: `F${i}` }))
+	const syncthing = await startSyncthing({ requireKey: true, folders, folderState: 'starting', statusDelay: 30 })
+	const { context, record } = makeContext()
+	const instance = new ModuleInstance(context)
+	await instance.init(baseConfig(syncthing.port), true, { apiKey: 'the-real-key' })
+	await waitFor(() => record.statuses.at(-1)?.status === 'ok', 'the connection to come up')
+
+	check('never more than four at once', syncthing.load.peak <= 4, String(syncthing.load.peak))
+	check('but more than one', syncthing.load.peak > 1, String(syncthing.load.peak))
+	check('every folder was read', syncthing.load.total === 20, String(syncthing.load.total))
+	check('the last folder has its values', record.variables.folder_f19_completion === 100)
+	check(
+		'the state starting is passed on',
+		record.variables.folder_f0_state === 'starting',
+		String(record.variables.folder_f0_state),
+	)
+	await instance.destroy()
+	syncthing.server.close()
+}
+
+console.log('12. changing the instance during a poll drops the old answers')
+{
+	const slow = await startSyncthing({ requireKey: true, version: 'v-old', statusDelay: 400 })
+	const next = await startSyncthing({ requireKey: true, version: 'v-new' })
+	const { context, record } = makeContext()
+	const versions = []
+	const publish = context.setVariableValues
+	context.setVariableValues = (values) => {
+		if (values.version) versions.push(values.version)
+		publish(values)
+	}
+	const instance = new ModuleInstance(context)
+	await instance.init(baseConfig(slow.port), true, { apiKey: 'the-real-key' })
+	await waitFor(() => slow.load.open > 0, 'the slow poll to be under way')
+	const changedAt = Date.now()
+	await instance.configUpdated(baseConfig(next.port), { apiKey: 'the-real-key' })
+	await waitFor(() => record.variables.version === 'v-new', 'the new instance')
+
+	check('the old instance is never published', !versions.includes('v-old'), versions.join(', '))
+	check(
+		'the new one follows at once, not at the next interval',
+		Date.now() - changedAt < 3000,
+		String(Date.now() - changedAt),
+	)
+	check('no event stream is opened on the old one', !slow.seen.some((r) => r.path === '/rest/events'))
+	await instance.destroy()
+	for (const s of [slow, next]) {
+		s.server.closeAllConnections()
+		s.server.close()
+	}
+}
+
+console.log('13. presets of folders with similar names stay apart')
+{
+	const folders = ['music', 'music-pause', 'music-override', 'music-revert'].map((id) => ({ id, label: id }))
+	folders[0].type = 'sendonly'
+	const syncthing = await startSyncthing({ requireKey: true, folders })
+	const { context, record } = makeContext()
+	let structure = []
+	const setPresets = context.setPresetDefinitions
+	context.setPresetDefinitions = (s, presets) => {
+		structure = s
+		setPresets(s, presets)
+	}
+	const instance = new ModuleInstance(context)
+	await instance.init(baseConfig(syncthing.port), true, { apiKey: 'the-real-key' })
+	await waitFor(() => Object.keys(record.presets).some((id) => id.startsWith('folder_')), 'folder presets')
+
+	const ids = structure.find((s) => s.id === 'folders')?.definitions ?? []
+	check('no preset is listed twice', new Set(ids).size === ids.length, ids.join(', '))
+	check('four folders, four pause buttons, one override', ids.length === 9, String(ids.length))
+	const names = ids.map((id) => record.presets[id]?.name)
+	check('the pause button of music exists', names.includes('Folder music: pause'), names.join(', '))
+	check('and so does the folder music-pause', names.includes('Folder music-pause'), names.join(', '))
+	await instance.destroy()
+	syncthing.server.close()
+}
+
+console.log('14. a cleared port field means the default port everywhere')
+{
+	// Requests to the default port are sent to the fake instead, so that a real Syncthing on this
+	// machine is left alone. Anything that goes to another port, such as 80, fails.
+	const syncthing = await startSyncthing({ requireKey: true, apiKey: 'found-key' })
+	const realRequest = http.request
+	const ports = new Set()
+	http.request = (options, callback) => {
+		ports.add(options.port)
+		return realRequest({ ...options, port: options.port === 8384 ? syncthing.port : 1 }, callback)
+	}
+	syncBuiltinESMExports()
+
+	const { context, record } = makeContext()
+	const instance = new ModuleInstance(context)
+	await instance.init(baseConfig(0), true, { apiKey: '' })
+	const cameUp = await waitFor(() => record.statuses.at(-1)?.status === 'ok', 'the connection to come up')
+	check('the key is found and the connection comes up', cameUp, JSON.stringify(record.statuses.at(-1)))
+	check('only the default port is used', [...ports].join() === '8384', [...ports].join())
+	check('the shown address agrees', record.variables.gui_url === 'http://127.0.0.1:8384', record.variables.gui_url)
+
+	await instance.destroy()
+	http.request = realRequest
+	syncBuiltinESMExports()
+	syncthing.server.close()
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)

@@ -160,6 +160,8 @@ export function UpdatePresets(self: ModuleInstance): void {
 	const folderPresetIds: string[] = []
 	for (const folder of self.state.folders) {
 		const id = `folder_${folder.varPrefix}`
+		// The double underscore keeps "pause" of a folder "music" apart from a folder "music_pause":
+		// a cleaned-up prefix never contains two underscores in a row.
 		folderPresetIds.push(id)
 		presets[id] = {
 			type: 'simple',
@@ -197,7 +199,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 			],
 		}
 
-		const pauseId = `${id}_pause`
+		const pauseId = `${id}__pause`
 		folderPresetIds.push(pauseId)
 		presets[pauseId] = {
 			type: 'simple',
@@ -222,7 +224,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 
 		// Override and revert only do anything on the matching folder type, so only offer them there.
 		if (folder.type === 'sendonly') {
-			const overrideId = `${id}_override`
+			const overrideId = `${id}__override`
 			folderPresetIds.push(overrideId)
 			presets[overrideId] = {
 				type: 'simple',
@@ -241,7 +243,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 		}
 
 		if (folder.type === 'receiveonly') {
-			const revertId = `${id}_revert`
+			const revertId = `${id}__revert`
 			folderPresetIds.push(revertId)
 			presets[revertId] = {
 				type: 'simple',

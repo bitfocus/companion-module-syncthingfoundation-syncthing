@@ -1,6 +1,8 @@
 /** The folder states Syncthing reports, plus the ones this module derives itself. */
 export const FOLDER_STATES = [
 	'idle',
+	// Reported since Syncthing 2.1, while a folder is being set up after a start or a resume.
+	'starting',
 	'scanning',
 	'scan-waiting',
 	'sync-preparing',

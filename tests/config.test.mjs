@@ -1,6 +1,6 @@
 // Checks that a freshly added connection contacts nothing until a host has been chosen.
 const D = '../dist'
-const { GetConfigFields, DEFAULT_CONFIG, guiUrlFor, NO_HOST, HOST_REGEX } = await import(`${D}/config.js`)
+const { GetConfigFields, DEFAULT_CONFIG, guiUrlFor, portFor, NO_HOST, HOST_REGEX } = await import(`${D}/config.js`)
 
 let failures = 0
 const check = (name, cond, detail = '') => {
@@ -182,6 +182,16 @@ console.log('8. the discovery hint when nothing has been heard')
 	const info = field(GetConfigFields(), 'info')
 	check('it explains the wait', /30 to 60/.test(info?.value ?? ''), info?.value)
 	check('it explains the localhost-only case', /localhost only/i.test(info?.value ?? ''), info?.value)
+}
+
+console.log('9. the address shown is one that works')
+{
+	const config = { host: '2001:db8::5', port: 8384, useHttps: false }
+	check('an IPv6 host gets brackets', guiUrlFor(config) === 'http://[2001:db8::5]:8384', guiUrlFor(config))
+	check('the result is a valid URL', new URL(guiUrlFor(config)).port === '8384')
+	check('a name stays as it is', guiUrlFor({ ...config, host: 'nas.lan' }) === 'http://nas.lan:8384')
+	check('a cleared port means the default one', portFor({ port: 0 }) === 8384 && portFor({}) === 8384)
+	check('any other port is kept', portFor({ port: 8380 }) === 8380)
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)

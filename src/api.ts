@@ -13,6 +13,12 @@ export interface SyncthingApiOptions {
 	timeout: number
 }
 
+/** Builds the address of a web interface. An IPv6 host needs brackets in a URL, though nowhere else. */
+export function baseUrlOf(host: string, port: number, useHttps: boolean): string {
+	const urlHost = host.includes(':') ? `[${host}]` : host
+	return `${useHttps ? 'https' : 'http'}://${urlHost}:${port}`
+}
+
 /** An error carrying the HTTP status code, so callers can tell auth failures from outages. */
 export class SyncthingApiError extends Error {
 	readonly statusCode: number | undefined
@@ -60,7 +66,7 @@ export class SyncthingApi {
 
 	/** The base URL of the instance, for display in logs and errors. */
 	get baseUrl(): string {
-		return `${this.#options.useHttps ? 'https' : 'http'}://${this.#options.host}:${this.#options.port}`
+		return baseUrlOf(this.#options.host, this.#options.port, this.#options.useHttps)
 	}
 
 	async get<T>(path: string, query?: RequestConfig['query'], extra?: Partial<RequestConfig>): Promise<T> {

@@ -149,6 +149,7 @@ check('device connected as string', dv['device_DEV1_connected'] === 'true')
 console.log('8. folder states cover what Syncthing reports')
 for (const s of [
 	'idle',
+	'starting',
 	'scanning',
 	'syncing',
 	'error',

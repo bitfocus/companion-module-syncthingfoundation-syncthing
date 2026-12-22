@@ -141,5 +141,11 @@ check('0s -> 00:00:00', formatUptime(0) === '00:00:00', formatUptime(0))
 check('negative clamps', formatUptime(-5) === '00:00:00', formatUptime(-5))
 
 server.close()
+console.log('9. baseUrl')
+const baseUrl = (host) =>
+	new SyncthingApi({ host, port: 8384, apiKey: '', useHttps: true, ignoreCertErrors: true, timeout: 1 }).baseUrl
+check('IPv6 in brackets', baseUrl('fe80::1') === 'https://[fe80::1]:8384', baseUrl('fe80::1'))
+check('IPv4 without', baseUrl('10.0.0.5') === 'https://10.0.0.5:8384', baseUrl('10.0.0.5'))
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)
 process.exit(failures === 0 ? 0 : 1)

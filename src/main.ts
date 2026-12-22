@@ -4,7 +4,7 @@ import {
 	type CompanionVariableValues,
 	type SomeCompanionConfigField,
 } from '@companion-module/base'
-import { DEFAULT_CONFIG, GetConfigFields, guiUrlFor, type ModuleConfig, type ModuleSecrets } from './config.js'
+import { DEFAULT_CONFIG, GetConfigFields, guiUrlFor, portFor, type ModuleConfig, type ModuleSecrets } from './config.js'
 import {
 	deviceVariableValues,
 	folderVariableValues,
@@ -72,8 +72,11 @@ const DETAIL_SECONDS_WITHOUT_EVENTS = 30
  * there is nothing here worth asking anybody to tune.
  */
 const BASE_POLL_SECONDS = 5
-/** The Syncthing web interface port, used for probing before one has been configured. */
-const DEFAULT_PORT = 8384
+/**
+ * How many folder and device requests run at once. The folder call is expensive for Syncthing, so
+ * a large setup is read a few at a time rather than all in the same moment.
+ */
+const DETAIL_CONCURRENCY = 4
 
 export { UpgradeScripts }
 
@@ -174,7 +177,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	 * off: a machine with no Syncthing on the network simply never hears anything.
 	 */
 	#applyLanScan(): void {
-		const settings = `${this.config.port || DEFAULT_PORT}|${this.config.ignoreCertErrors}`
+		const settings = `${portFor(this.config)}|${this.config.ignoreCertErrors}`
 
 		if (this.#scanner) {
 			if (settings !== this.#probeSettings) {
@@ -193,8 +196,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.#scanner = new LanScanner({
 			createSocket: () => this.createSharedUdpSocket('udp4'),
 			// Read at call time, so changing the port applies without rebuilding the scanner.
-			probe: async (address) =>
-				createHttpProbe(this.config.port || DEFAULT_PORT, this.config.ignoreCertErrors)(address),
+			probe: async (address) => createHttpProbe(portFor(this.config), this.config.ignoreCertErrors)(address),
 			resolveName: createNameResolver(),
 			ownAddresses: localIpv4Addresses,
 			onChange: (hosts) => {
@@ -267,8 +269,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	/**
-	 * Runs a one-shot API call on behalf of an action, turning failures into a log entry
-	 * and a connection status rather than an unhandled rejection.
+	 * Runs a one-shot API call on behalf of an action, turning failures into a log entry rather than
+	 * an unhandled rejection.
+	 *
+	 * Only a failure to reach Syncthing, or a rejected API key, says anything about the connection.
+	 * Any other error answer proves that the connection works and only this one request did not, for
+	 * example because it named a folder that does not exist.
 	 */
 	async runAction(name: string, fn: (api: SyncthingApi) => Promise<void>): Promise<void> {
 		const api = this.#api
@@ -281,6 +287,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			await fn(api)
 			this.log('debug', `${name}: ok`)
 		} catch (error) {
+			if (error instanceof SyncthingApiError && error.statusCode !== undefined && !error.isAuthFailure) {
+				this.log('warn', `${name} failed: ${error.message}`)
+				return
+			}
 			this.#reportFailure(`${name} failed`, error)
 		}
 	}
@@ -313,7 +323,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 		this.#api = new SyncthingApi({
 			host: this.config.host,
-			port: this.config.port,
+			port: portFor(this.config),
 			apiKey: this.secrets.apiKey,
 			useHttps: this.config.useHttps,
 			ignoreCertErrors: this.config.ignoreCertErrors,
@@ -335,7 +345,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		try {
 			const key = await discoverApiKey({
 				host: this.config.host,
-				port: this.config.port,
+				port: portFor(this.config),
 				useHttps: this.config.useHttps,
 				ignoreCertErrors: this.config.ignoreCertErrors,
 				timeout: REQUEST_TIMEOUT_MS,
@@ -381,7 +391,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 	/**
 	 * Reads the current state from Syncthing and publishes it as variables and feedbacks.
-	 * Overlapping calls are skipped, so a slow instance cannot pile up requests.
+	 * Overlapping calls are skipped, so a slow instance cannot pile up requests. Results that arrive
+	 * after the settings have changed are thrown away.
 	 *
 	 * @param forceDetails Fetch folder and device details regardless of the detail interval.
 	 */
@@ -400,6 +411,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				api.get<ConfigFolder[]>('/rest/config/folders'),
 			])
 
+			if (this.#api !== api) return
+
 			if (!this.state.connected) {
 				this.log('info', `Connected to Syncthing ${version.version} at ${api.baseUrl}`)
 			}
@@ -408,6 +421,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 			if (this.#shouldPollDetails(forceDetails)) {
 				await this.#pollDetails(api)
+				if (this.#api !== api) return
 				this.#lastDetailPoll = Date.now()
 			}
 
@@ -420,9 +434,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			this.checkAllFeedbacks()
 			this.#startEventStream(api)
 		} catch (error) {
-			this.#reportFailure('Polling failed', error)
+			if (this.#api === api) this.#reportFailure('Polling failed', error)
 		} finally {
 			this.#pollInFlight = false
+			// The settings changed while this poll was running, so the poll for the new ones was
+			// skipped as overlapping. Its turn is now.
+			if (this.#api && this.#api !== api) void this.poll()
 		}
 	}
 
@@ -720,10 +737,11 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	/**
 	 * Fetches per-folder status and per-device completion.
 	 * Failures of single entries are tolerated, so one broken folder does not blank everything.
+	 * Only a few requests run at once, see DETAIL_CONCURRENCY.
 	 */
 	async #pollDetails(api: SyncthingApi): Promise<void> {
-		await Promise.all([
-			(async () => {
+		const tasks: (() => Promise<void>)[] = [
+			async () => {
 				try {
 					const answer = await api.get<RestartRequired>('/rest/config/restart-required')
 					this.state.restartRequired = answer.requiresRestart === true
@@ -731,9 +749,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					// Older versions may not have this endpoint; it is not worth failing the poll over.
 					this.state.restartRequired = false
 				}
-			})(),
+			},
 
-			...this.state.folders.map(async (folder) => {
+			...this.state.folders.map((folder) => async () => {
 				if (folder.paused) {
 					// A paused folder reports nothing useful and the call is expensive, so skip it.
 					folder.state = 'paused'
@@ -756,7 +774,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				}
 			}),
 
-			...this.state.devices.map(async (device) => {
+			...this.state.devices.map((device) => async () => {
 				if (device.paused) {
 					device.completion = 0
 					device.needBytes = 0
@@ -772,7 +790,13 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					this.log('warn', `Could not read completion of device ${device.name}: ${describe(error)}`)
 				}
 			}),
-		])
+		]
+
+		const worker = async (): Promise<void> => {
+			// Stops early when the settings change, since nobody is interested in the rest then.
+			for (let task = tasks.shift(); task && this.#api === api; task = tasks.shift()) await task()
+		}
+		await Promise.all(Array.from({ length: DETAIL_CONCURRENCY }, worker))
 	}
 
 	/**

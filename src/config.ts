@@ -1,4 +1,5 @@
 import type { DropdownChoice, SomeCompanionConfigField } from '@companion-module/base'
+import { baseUrlOf } from './api.js'
 import type { LanHost } from './lanscan.js'
 
 export type ModuleConfig = {
@@ -41,11 +42,20 @@ export const NO_HOST = ''
 export const HOST_REGEX =
 	'/^$|^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$|^[0-9A-Fa-f:]+$/'
 
+/**
+ * The port to use for a given configuration, which is the default one when the field was cleared.
+ *
+ * Everything that needs the port goes through here. Otherwise the address on display could name
+ * the default port while the connection itself went to port 80.
+ */
+export function portFor(config: Pick<ModuleConfig, 'port'>): number {
+	return config.port || DEFAULT_CONFIG.port
+}
+
 /** The base URL of the web interface for a given configuration. */
 export function guiUrlFor(config: Pick<ModuleConfig, 'host' | 'port' | 'useHttps'>): string {
 	if (!config.host) return ''
-	const port = config.port || DEFAULT_CONFIG.port
-	return `${config.useHttps ? 'https' : 'http'}://${config.host}:${port}`
+	return baseUrlOf(config.host, portFor(config), config.useHttps)
 }
 
 /** The label for one found host: address, resolved name where there is one, and device ID. */
