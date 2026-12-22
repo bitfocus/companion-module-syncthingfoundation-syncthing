@@ -8,6 +8,32 @@ All notable changes to this module are recorded here. The format follows
 
 Nothing yet.
 
+## [1.0.2] - 2026-12-22
+
+### Changed
+
+- The module uses module API 2.2 on Node.js 26 and needs Companion 5.1 or newer. Older versions of
+  Companion keep version 1.0.1.
+- Folder and device details are requested four at a time instead of all in the same moment, which is
+  easier on an instance with many folders.
+
+### Added
+
+- The folder state `starting`, which Syncthing reports since version 2.1 while it sets a folder up.
+  It used to show as `unknown`.
+
+### Fixed
+
+- An action that Syncthing answers with an error, for example because it names a folder that does
+  not exist, no longer marks the whole connection as failed. It is logged as a warning.
+- A cleared GUI port now means 8384 for the connection as well. The address shown already said so,
+  while the connection went to port 80.
+- `gui_url` is a valid address when the host is an IPv6 address.
+- Changing the host while a poll was running could briefly show the values of the old instance, and
+  the new one only followed at the next poll.
+- The pause, override and revert presets of a folder could replace the preset of another folder whose
+  id ends in one of those words, such as `music` and `music-pause`.
+
 ## [1.0.1] - 2026-10-11
 
 ### Changed

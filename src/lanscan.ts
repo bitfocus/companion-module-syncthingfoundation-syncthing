@@ -307,12 +307,12 @@ export function createReusableSocket(): DiscoverySocket {
 
 /** Narrows any event-emitting UDP socket to the handful of members the scanner uses. */
 function asDiscoverySocket(socket: {
-	on(event: string, listener: (...args: never[]) => void): unknown
+	on(event: string, listener: (...args: any[]) => void): unknown
 	bind(port: number, address?: string, callback?: () => void): unknown
 	close(callback?: () => void): unknown
 }): DiscoverySocket {
 	return {
-		on(event: string, listener: (...args: never[]) => void): void {
+		on(event: string, listener: (...args: any[]) => void): void {
 			socket.on(event, listener)
 		},
 		bind(port: number, address?: string, callback?: () => void): void {
